@@ -51,6 +51,7 @@
         <button type="button" role="tab" data-tab="messages">Messages <span class="badge" id="badge-messages" hidden></span></button>
         <button type="button" role="tab" data-tab="menu">Menu</button>
         <button type="button" role="tab" data-tab="offers">Offers &amp; Start</button>
+        <button type="button" role="tab" data-tab="loyalty">Loyalty Cards</button>
         <button type="button" role="tab" data-tab="cakes">Cake builder</button>
         <button type="button" role="tab" data-tab="gallery">Gallery</button>
         <button type="button" role="tab" data-tab="reviews">Reviews</button>
@@ -163,6 +164,55 @@
         </form>
         <div class="form-error alert alert-error" id="slide-error" role="alert" hidden></div>
         <div id="slides-list"></div>
+      </section>
+
+      <section data-panel="loyalty" hidden>
+        <div class="panel-head">
+          <div>
+            <h1>Loyalty Stamp Cards</h1>
+            <p class="muted small">Set up digital stamp cards for specific products or categories. Customers automatically earn stamps when their order is confirmed or completed, and you can also stamp or redeem walk-in cards below.</p>
+          </div>
+          <button type="button" class="btn btn-gold btn-sm" id="add-loyalty-card-btn">+ New loyalty card</button>
+        </div>
+
+        <h2 class="subpanel-heading">Active &amp; Draft Stamp Cards</h2>
+        <div id="loyalty-cards-list"></div>
+
+        <h2 class="subpanel-heading" style="margin-top: 32px;">Walk-in Stamp Desk</h2>
+        <p class="muted small" style="margin: 0 0 12px;">Quickly stamp or redeem a customer's card at the counter using their phone number.</p>
+        <form class="card form-card walkin-stamp-form" id="walkin-stamp-form">
+          <div class="field" style="margin: 0; min-width: 190px; flex: 1;">
+            <label for="ws-card">Loyalty card</label>
+            <select id="ws-card" name="card_id" required></select>
+          </div>
+          <div class="field" style="margin: 0; min-width: 170px; flex: 1;">
+            <label for="ws-phone">Customer phone</label>
+            <input type="tel" id="ws-phone" name="customer_phone" maxlength="30" required placeholder="+961 79 123 456">
+          </div>
+          <div class="field" style="margin: 0; min-width: 150px; flex: 1;">
+            <label for="ws-name">Name <span class="optional">(optional)</span></label>
+            <input type="text" id="ws-name" name="customer_name" maxlength="80" placeholder="e.g. Nadia">
+          </div>
+          <div class="field" style="margin: 0; width: 92px;">
+            <label for="ws-delta">Stamps</label>
+            <input type="number" id="ws-delta" name="delta" min="1" max="20" value="1">
+          </div>
+          <button type="submit" class="btn btn-gold" id="ws-submit">+ Stamp Card</button>
+          <button type="button" class="btn btn-outline" id="ws-redeem">Redeem Full Card</button>
+        </form>
+        <div class="form-error alert alert-error" id="ws-error" role="alert" hidden></div>
+
+        <div class="panel-head" style="margin-top: 30px; margin-bottom: 12px;">
+          <div>
+            <h2 class="subpanel-heading" style="margin: 0;">Customer Stamp Wallets</h2>
+            <p class="muted small" style="margin: 2px 0 0;">Live stamp progress by phone number. Click +1 or Redeem anytime.</p>
+          </div>
+          <div class="orders-tools">
+            <input type="search" id="loyalty-member-search" placeholder="Search phone or name…" aria-label="Search loyalty members" style="min-width: 210px;">
+            <select id="loyalty-member-card-filter" aria-label="Filter by card"><option value="">All cards</option></select>
+          </div>
+        </div>
+        <div id="loyalty-members-list"></div>
       </section>
 
       <section data-panel="cakes" hidden>
@@ -514,6 +564,96 @@
       <div class="dialog-actions">
         <button type="button" class="btn btn-ghost" data-close>Cancel</button>
         <button type="submit" class="btn btn-gold">Save question</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Loyalty Card editor -->
+  <dialog id="loyalty-card-dialog" class="admin-dialog admin-dialog-wide">
+    <form id="loyalty-card-form" class="dialog-body">
+      <h2 id="loyalty-dialog-title">New loyalty card</h2>
+
+      <div id="loyalty-card-live-preview" class="admin-loyalty-preview"></div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="lc-title">Card title</label>
+          <input type="text" id="lc-title" name="title" maxlength="100" required placeholder="e.g. SAVORY Café & Crepe Loyalty Card">
+        </div>
+        <div class="field" style="max-width: 150px;">
+          <label for="lc-stamps">Stamps needed</label>
+          <input type="number" id="lc-stamps" name="stamps_required" min="2" max="20" value="10" required>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="lc-subtitle">Card tagline / description</label>
+        <input type="text" id="lc-subtitle" name="subtitle" maxlength="240" placeholder="Collect 10 stamps and receive the next regular coffee for FREE">
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="lc-mode">Which products earn a stamp?</label>
+          <select id="lc-mode" name="qualifying_mode">
+            <option value="items">Specific menu products</option>
+            <option value="category">A whole category</option>
+            <option value="any">Any menu product</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="lc-badge">Product badge label</label>
+          <input type="text" id="lc-badge" name="badge_text" maxlength="30" value="+1 Stamp" placeholder="+1 Stamp">
+        </div>
+      </div>
+
+      <div class="field" id="lc-items-wrap">
+        <label>Select qualifying products</label>
+        <div class="loyalty-product-picker" id="lc-items-picker"></div>
+      </div>
+
+      <div class="field" id="lc-category-wrap" hidden>
+        <label for="lc-category">Qualifying category</label>
+        <select id="lc-category" name="qualifying_category"></select>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label for="lc-reward-type">Reward when card is full</label>
+          <select id="lc-reward-type" name="reward_type">
+            <option value="free_item">Free product</option>
+            <option value="percent">Percentage discount (%)</option>
+            <option value="fixed">Fixed amount discount ($)</option>
+          </select>
+        </div>
+        <div class="field" id="lc-reward-item-wrap">
+          <label for="lc-reward-item">Free reward product</label>
+          <select id="lc-reward-item" name="reward_item_id"></select>
+        </div>
+        <div class="field" id="lc-reward-value-wrap" hidden>
+          <label for="lc-reward-value" id="lc-reward-value-label">Discount value</label>
+          <input type="number" id="lc-reward-value" name="reward_value" min="1" step="0.01" placeholder="e.g. 20">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="lc-reward-label">Reward text shown on the card <span class="optional">(optional — auto-generated if blank)</span></label>
+        <input type="text" id="lc-reward-label" name="reward_label" maxlength="100" placeholder="e.g. 1 FREE Hot Chocolate">
+      </div>
+
+      <div class="field-row">
+        <div class="field" style="max-width: 140px;">
+          <label for="lc-sort">Sort order</label>
+          <input type="number" id="lc-sort" name="sort_order" min="0" max="9999" value="0">
+        </div>
+        <div class="field" style="justify-content: center;">
+          <label class="checkbox"><input type="checkbox" name="active" id="lc-active" checked> Active on the Menu storefront</label>
+        </div>
+      </div>
+
+      <div class="form-error alert alert-error" role="alert" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-gold">Save loyalty card</button>
       </div>
     </form>
   </dialog>

@@ -100,6 +100,7 @@ const MIGRATIONS = [
   migrateToVersion6,
   migrateToVersion7,
   migrateToVersion8,
+  migrateToVersion9,
 ];
 const LATEST = MIGRATIONS.length;
 
@@ -119,6 +120,97 @@ function backup(fromVersion) {
   if (!fs.existsSync(target)) {
     db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
     console.log(`Backed up the database to ${target} before upgrading it.`);
+  }
+}
+
+// Version 9: digital stamp loyalty cards, customer stamp wallets, stamp history, and order loyalty tracking.
+function migrateToVersion9() {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS loyalty_cards (
+      id                  INTEGER PRIMARY KEY,
+      title               TEXT NOT NULL,
+      subtitle            TEXT NOT NULL DEFAULT '',
+      stamps_required     INTEGER NOT NULL DEFAULT 10,
+      qualifying_mode     TEXT NOT NULL DEFAULT 'items' CHECK (qualifying_mode IN ('items', 'category', 'any')),
+      qualifying_item_ids TEXT NOT NULL DEFAULT '[]',
+      qualifying_category TEXT NOT NULL DEFAULT '',
+      reward_type         TEXT NOT NULL DEFAULT 'free_item' CHECK (reward_type IN ('free_item', 'percent', 'fixed')),
+      reward_item_id      INTEGER,
+      reward_value        INTEGER NOT NULL DEFAULT 0,
+      reward_label        TEXT NOT NULL DEFAULT '',
+      badge_text          TEXT NOT NULL DEFAULT '+1 Stamp',
+      active              INTEGER NOT NULL DEFAULT 1,
+      sort_order          INTEGER NOT NULL DEFAULT 0,
+      created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_wallets (
+      id                  INTEGER PRIMARY KEY,
+      card_id             INTEGER NOT NULL REFERENCES loyalty_cards(id) ON DELETE CASCADE,
+      customer_phone      TEXT NOT NULL,
+      customer_name       TEXT NOT NULL DEFAULT '',
+      stamps              INTEGER NOT NULL DEFAULT 0,
+      total_stamps_earned INTEGER NOT NULL DEFAULT 0,
+      rewards_redeemed    INTEGER NOT NULL DEFAULT 0,
+      updated_at          TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(card_id, customer_phone)
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_events (
+      id             INTEGER PRIMARY KEY,
+      card_id        INTEGER NOT NULL REFERENCES loyalty_cards(id) ON DELETE CASCADE,
+      customer_phone TEXT NOT NULL,
+      order_id       INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+      delta          INTEGER NOT NULL,
+      reason         TEXT NOT NULL DEFAULT '',
+      note           TEXT NOT NULL DEFAULT '',
+      created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_loyalty_wallets_phone ON loyalty_wallets(customer_phone);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_events_phone ON loyalty_events(customer_phone, created_at DESC);
+  `);
+
+  const orderCols = new Set(db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name));
+  if (!orderCols.has('loyalty_card_id')) db.exec('ALTER TABLE orders ADD COLUMN loyalty_card_id INTEGER');
+  if (!orderCols.has('loyalty_discount_cents')) db.exec('ALTER TABLE orders ADD COLUMN loyalty_discount_cents INTEGER NOT NULL DEFAULT 0');
+  if (!orderCols.has('loyalty_reward_label')) db.exec("ALTER TABLE orders ADD COLUMN loyalty_reward_label TEXT NOT NULL DEFAULT ''");
+  if (!orderCols.has('loyalty_stamps_awarded')) db.exec('ALTER TABLE orders ADD COLUMN loyalty_stamps_awarded INTEGER NOT NULL DEFAULT 0');
+
+  const itemCols = new Set(db.prepare('PRAGMA table_info(order_items)').all().map((c) => c.name));
+  if (!itemCols.has('menu_item_id')) db.exec('ALTER TABLE order_items ADD COLUMN menu_item_id INTEGER');
+
+  if (db.prepare('SELECT COUNT(*) AS n FROM loyalty_cards').get().n === 0) {
+    const signatureNames = [
+      'Hot chocolate',
+      'Ferrero & Hazelnut Thick Shake',
+      'Triple Belgian Chocolate Crepe',
+      'Pistachio & Kunafa Crunch Crepe',
+      'Savory Oreo & Brownie Flurry',
+    ];
+    const findItem = db.prepare('SELECT id, name FROM menu_items WHERE name = ?');
+    const found = signatureNames.map((n) => findItem.get(n)).filter(Boolean);
+    const hotChoc = found.find((i) => i.name === 'Hot chocolate') || found[0] || null;
+    const mode = found.length ? 'items' : 'any';
+    const itemIds = JSON.stringify(found.map((i) => i.id));
+
+    db.prepare(`
+      INSERT INTO loyalty_cards (
+        title, subtitle, stamps_required, qualifying_mode, qualifying_item_ids,
+        qualifying_category, reward_type, reward_item_id, reward_value,
+        reward_label, badge_text, active, sort_order
+      )
+      VALUES (?, ?, ?, ?, ?, '', 'free_item', ?, 0, ?, ?, 1, 0)
+    `).run(
+      'SAVORY Café & Crepe Loyalty Card',
+      'Collect 10 stamps on signature drinks, crepes & flurries and enjoy your next Hot Chocolate on us.',
+      10,
+      mode,
+      itemIds,
+      hotChoc ? hotChoc.id : null,
+      hotChoc ? `1 FREE ${hotChoc.name}` : 'Next Regular Drink FREE',
+      '+1 Stamp',
+    );
   }
 }
 

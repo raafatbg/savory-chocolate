@@ -6,6 +6,10 @@ import { parseOptions, priceChoices } from '../menu-options.js';
 import { withImage } from '../uploads.js';
 import { orderMessage, whatsappLink } from '../whatsapp.js';
 import {
+  getActiveCards, getCustomerWallet, parseCard, countQualifyingStamps,
+  computeRewardApplication, redeemCardInTransaction, getMenuMap,
+} from '../loyalty.js';
+import {
   HttpError, bad, text, int, customer, pickupDate, pickupTime, fulfillment, email,
 } from '../validate.js';
 
@@ -78,6 +82,14 @@ router.get('/branches', (req, res) => {
   res.json(db.prepare(`
     SELECT id, name, address, phone, whatsapp, maps_link FROM branches WHERE available = 1 ORDER BY sort_order, id
   `).all());
+});
+
+router.get('/loyalty/cards', (req, res) => {
+  res.json(getActiveCards());
+});
+
+router.get('/loyalty/wallet', (req, res) => {
+  res.json(getCustomerWallet(req.query.phone));
 });
 
 // ---------- Live Order Status Tracker ----------
@@ -188,13 +200,32 @@ router.post('/orders/menu', (req, res) => {
     const { extra, summary } = priceChoices(item.name, parseOptions(item.options), line.choices);
     const itemNote = text(line?.note, 'Item note', { max: 200 });
     if (itemNote) summary.Note = itemNote;
-    return { name: item.name, unit_price_cents: item.price_cents + extra, quantity, details: summary };
+    return { menu_item_id: item.id, name: item.name, unit_price_cents: item.price_cents + extra, quantity, details: summary };
   });
+
+  // Optional loyalty card redemption when customer has collected enough stamps.
+  let loyaltyRedeem = null;
+  if (body.loyalty_redeem_card_id) {
+    const cardId = int(body.loyalty_redeem_card_id, 'Loyalty card');
+    const row = db.prepare('SELECT * FROM loyalty_cards WHERE id = ? AND active = 1').get(cardId);
+    if (!row) throw bad('That loyalty card is no longer active.');
+    const card = parseCard(row);
+    const rawSubtotal = lines.reduce((sum, l) => sum + l.unit_price_cents * l.quantity, 0);
+    const app = computeRewardApplication(card, lines, rawSubtotal);
+    if (app.free_line) lines.push(app.free_line);
+    loyaltyRedeem = { cardId: card.id, discount_cents: app.discount_cents, label: app.label };
+  }
+
+  // Calculate potential stamps this order will earn once confirmed/completed by the shop.
+  const menuById = getMenuMap();
+  const potential_stamps = getActiveCards()
+    .map((card) => ({ card_id: card.id, title: card.title, count: countQualifyingStamps(card, lines, menuById) }))
+    .filter((p) => p.count > 0);
 
   const branch = pickBranch(body);
   limitOrders(req);
-  const order = saveOrder('menu', { who, date, time, notes, lines, settings, body, branch });
-  respondWithOrder(req, res, { type: 'menu', order, who, lines, notes, branch, settings });
+  const order = saveOrder('menu', { who, date, time, notes, lines, settings, body, branch, loyaltyRedeem });
+  respondWithOrder(req, res, { type: 'menu', order: { ...order, potential_stamps }, who, lines, notes, branch, settings });
 });
 
 router.post('/orders/cake', ...withImage((req, res) => {
@@ -272,29 +303,52 @@ function assertOrdersOpen() {
   return settings;
 }
 
-function saveOrder(type, { who, date, time, notes, lines, settings, body, branch = null, photo = '' }) {
+function saveOrder(type, { who, date, time, notes, lines, settings, body, branch = null, photo = '', loyaltyRedeem = null }) {
   const subtotal = lines.reduce((sum, l) => sum + l.unit_price_cents * l.quantity, 0);
-  const delivery = fulfillment(body, settings, subtotal);
-  const total = subtotal + delivery.fee_cents;
+  const discount = Math.min(subtotal, Math.max(0, loyaltyRedeem?.discount_cents || 0));
+  const discountedSubtotal = Math.max(0, subtotal - discount);
+  const delivery = fulfillment(body, settings, discountedSubtotal);
+  const total = discountedSubtotal + delivery.fee_cents;
 
   return transaction(() => {
     const code = newOrderCode();
     const { lastInsertRowid: orderId } = db.prepare(`
-      INSERT INTO orders (code, type, customer_name, customer_phone, customer_email, pickup_date, pickup_time, notes,
-                          total_cents, fulfillment, delivery_address, delivery_fee_cents, branch, reference_image)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(code, type, who.name, who.phone, who.email, date, time, notes,
-      total, delivery.fulfillment, delivery.address, delivery.fee_cents, branch?.name || '', photo);
+      INSERT INTO orders (
+        code, type, customer_name, customer_phone, customer_email, pickup_date, pickup_time, notes,
+        total_cents, fulfillment, delivery_address, delivery_fee_cents, branch, reference_image,
+        loyalty_card_id, loyalty_discount_cents, loyalty_reward_label
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      code, type, who.name, who.phone, who.email, date, time, notes,
+      total, delivery.fulfillment, delivery.address, delivery.fee_cents, branch?.name || '', photo,
+      loyaltyRedeem?.cardId || null, discount, loyaltyRedeem?.label || '',
+    );
 
     const insertLine = db.prepare(`
-      INSERT INTO order_items (order_id, name, unit_price_cents, quantity, details) VALUES (?, ?, ?, ?, ?)
+      INSERT INTO order_items (order_id, menu_item_id, name, unit_price_cents, quantity, details)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
-    for (const l of lines) insertLine.run(orderId, l.name, l.unit_price_cents, l.quantity, JSON.stringify(l.details));
+    for (const l of lines) {
+      insertLine.run(orderId, l.menu_item_id || null, l.name, l.unit_price_cents, l.quantity, JSON.stringify(l.details));
+    }
+
+    if (loyaltyRedeem?.cardId) {
+      redeemCardInTransaction({
+        cardId: loyaltyRedeem.cardId,
+        rawPhone: who.phone,
+        customerName: who.name,
+        orderId,
+        orderCode: code,
+      });
+    }
 
     return {
       code,
       total_cents: total,
       delivery_fee_cents: delivery.fee_cents,
+      loyalty_discount_cents: discount,
+      loyalty_reward_label: loyaltyRedeem?.label || '',
       fulfillment: delivery.fulfillment,
       delivery_address: delivery.address,
       pickup_date: date,

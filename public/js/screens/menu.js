@@ -178,7 +178,7 @@ if (initialHash && initialHash !== '#welcome') {
 }
 
 // ---------- Parallel Data Fetch ----------
-const [settings, loadedItems, loadedOffers, loadedSlides] = await Promise.all([
+const [settings, loadedItems, loadedOffers, loadedSlides, loadedLoyaltyCards] = await Promise.all([
   loadSettings(),
   api('/api/menu').catch((err) => {
     if (foldersGrid) foldersGrid.innerHTML = `<p class="alert alert-error">${esc(err.message)}</p>`;
@@ -186,12 +186,248 @@ const [settings, loadedItems, loadedOffers, loadedSlides] = await Promise.all([
   }),
   api('/api/offers').catch(() => []),
   api('/api/onboarding').catch(() => []),
+  api('/api/loyalty/cards').catch(() => []),
 ]);
 
 const items = Array.isArray(loadedItems) ? loadedItems : [];
 const offers = Array.isArray(loadedOffers) ? loadedOffers : [];
 const onboardingSlides = Array.isArray(loadedSlides) ? loadedSlides : [];
 const itemsById = new Map(items.map((i) => [i.id, i]));
+
+// ---------- Digital Stamp Loyalty Card State & Helpers ----------
+const LOYALTY_PHONE_KEY = 'savory_loyalty_phone_v1';
+let loyaltyCards = Array.isArray(loadedLoyaltyCards) ? loadedLoyaltyCards : [];
+let loyaltyPhone = (() => {
+  try { return localStorage.getItem(LOYALTY_PHONE_KEY) || ''; } catch { return ''; }
+})();
+let loyaltyWallet = {
+  phone: loyaltyPhone,
+  cards: loyaltyCards.map((c) => ({ ...c, stamps: 0, total_stamps_earned: 0, rewards_redeemed: 0, can_redeem: false })),
+  events: [],
+};
+let selectedLoyaltyCardId = loyaltyCards[0]?.id || null;
+let redeemLoyaltyCardId = null;
+
+function itemQualifiesForCard(card, item) {
+  if (!card || !item) return false;
+  if (card.qualifying_mode === 'any') return true;
+  if (card.qualifying_mode === 'category') {
+    return String(item.category || '').trim().toLowerCase() === String(card.qualifying_category || '').trim().toLowerCase();
+  }
+  return Array.isArray(card.qualifying_item_ids) && card.qualifying_item_ids.includes(Number(item.id));
+}
+
+function getLoyaltyCardForItem(item) {
+  return (loyaltyWallet.cards || loyaltyCards).find((c) => itemQualifiesForCard(c, item)) || null;
+}
+
+function updateHeaderLoyaltyPill() {
+  const btn = document.getElementById('header-loyalty-btn');
+  const pill = document.getElementById('header-loyalty-pill');
+  if (!btn) return;
+  const activeCards = loyaltyWallet.cards || [];
+  btn.hidden = activeCards.length === 0;
+  if (!pill || !activeCards.length) return;
+
+  const readyCard = activeCards.find((c) => c.can_redeem);
+  if (readyCard) {
+    pill.textContent = 'Reward!';
+    pill.classList.add('is-ready');
+    pill.hidden = false;
+  } else if (loyaltyWallet.phone) {
+    const best = activeCards.reduce((a, b) => (b.stamps > a.stamps ? b : a), activeCards[0]);
+    pill.textContent = `${best.stamps}/${best.stamps_required}`;
+    pill.classList.remove('is-ready');
+    pill.hidden = false;
+  } else {
+    pill.hidden = true;
+  }
+}
+
+async function loadLoyaltyWallet(rawPhone, { persist = true } = {}) {
+  const cleaned = String(rawPhone || '').trim();
+  if (persist) {
+    loyaltyPhone = cleaned;
+    try {
+      if (cleaned) localStorage.setItem(LOYALTY_PHONE_KEY, cleaned);
+      else localStorage.removeItem(LOYALTY_PHONE_KEY);
+    } catch { /* ignore */ }
+  }
+  if (!cleaned) {
+    loyaltyWallet = {
+      phone: '',
+      cards: loyaltyCards.map((c) => ({ ...c, stamps: 0, total_stamps_earned: 0, rewards_redeemed: 0, can_redeem: false })),
+      events: [],
+    };
+    redeemLoyaltyCardId = null;
+    updateHeaderLoyaltyPill();
+    renderLoyaltyShowcase();
+    if (typeof renderCart === 'function') renderCart();
+    return;
+  }
+  try {
+    const res = await api(`/api/loyalty/wallet?phone=${encodeURIComponent(cleaned)}`);
+    if (res && Array.isArray(res.cards)) {
+      loyaltyWallet = res;
+      if (!selectedLoyaltyCardId && res.cards[0]) selectedLoyaltyCardId = res.cards[0].id;
+      // Clear redemption selection if no longer eligible
+      if (redeemLoyaltyCardId && !res.cards.some((c) => c.id === redeemLoyaltyCardId && c.can_redeem)) {
+        redeemLoyaltyCardId = null;
+      }
+    }
+  } catch { /* keep existing state */ }
+  updateHeaderLoyaltyPill();
+  renderLoyaltyShowcase();
+  if (typeof renderCart === 'function') renderCart();
+}
+
+function computeCartLoyaltyState(subtotal) {
+  const activeCards = loyaltyWallet.cards || [];
+  const pending = [];
+  for (const card of activeCards) {
+    let earned = 0;
+    for (const l of cart) {
+      if (l.custom_box) continue;
+      const item = itemsById.get(l.id);
+      if (item && itemQualifiesForCard(card, item)) earned += l.quantity;
+    }
+    if (earned > 0) pending.push({ card, earned });
+  }
+
+  const redeemable = activeCards.filter((c) => c.can_redeem);
+  let activeRedeem = redeemable.find((c) => c.id === redeemLoyaltyCardId) || null;
+  let discountCents = 0;
+  let freeItemNote = '';
+
+  if (activeRedeem && cart.length > 0) {
+    if (activeRedeem.reward_type === 'percent') {
+      discountCents = Math.round((subtotal * Math.min(100, Math.max(1, activeRedeem.reward_value || 0))) / 100);
+    } else if (activeRedeem.reward_type === 'fixed') {
+      discountCents = Math.min(subtotal, Math.max(0, activeRedeem.reward_value || 0));
+    } else {
+      // free_item
+      const matchingLine = activeRedeem.reward_item_id
+        ? cart.find((l) => !l.custom_box && Number(l.id) === Number(activeRedeem.reward_item_id))
+        : null;
+      if (matchingLine) {
+        discountCents = lineUnitPrice(matchingLine);
+      } else if (activeRedeem.reward_item_name) {
+        freeItemNote = `+ 1 FREE ${activeRedeem.reward_item_name} added to your order`;
+      } else {
+        const prices = cart.map((l) => lineUnitPrice(l)).filter((p) => p > 0);
+        if (prices.length) discountCents = Math.min(...prices);
+      }
+    }
+  } else {
+    activeRedeem = null;
+  }
+
+  return { pending, redeemable, activeRedeem, discountCents, freeItemNote };
+}
+
+function renderLoyaltyShowcase() {
+  const host = document.getElementById('loyalty-showcase');
+  if (!host) return;
+  const cardsList = loyaltyWallet.cards || [];
+  if (!cardsList.length) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+
+  const card = cardsList.find((c) => c.id === selectedLoyaltyCardId) || cardsList[0];
+  selectedLoyaltyCardId = card.id;
+
+  const stampsCount = Math.max(0, Number(card.stamps) || 0);
+  const required = Math.max(2, Number(card.stamps_required) || 10);
+  const remaining = Math.max(0, required - stampsCount);
+
+  const circlesHtml = Array.from({ length: required }, (_, i) => {
+    const num = i + 1;
+    const filled = i < stampsCount;
+    return `
+      <div class="loyalty-stamp-circle ${filled ? 'is-stamped' : ''}" aria-label="Stamp ${num}: ${filled ? 'collected' : 'empty'}">
+        ${filled
+          ? `<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`
+          : `<span>${num}</span>`}
+      </div>`;
+  }).join('');
+
+  const qualifyingText = card.qualifying_mode === 'any'
+    ? 'Valid on any menu creation'
+    : card.qualifying_mode === 'category'
+      ? `Valid on ${card.qualifying_category}`
+      : (() => {
+          const names = (card.qualifying_item_ids || []).map((id) => itemsById.get(id)?.name).filter(Boolean);
+          if (!names.length) return 'Valid on marked menu items';
+          return `Valid on ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3} more` : ''}`;
+        })();
+
+  host.innerHTML = `
+    <div class="loyalty-showcase-head">
+      <div>
+        <span class="eyebrow left">SAVORY Rewards Club</span>
+        <h2 class="loyalty-showcase-heading">Collect Stamps, Unlock Free Treats</h2>
+      </div>
+      ${cardsList.length > 1 ? `
+        <div class="loyalty-card-tabs" role="tablist" aria-label="Loyalty programs">
+          ${cardsList.map((c) => `
+            <button type="button" class="loyalty-card-tab ${c.id === card.id ? 'active' : ''}" data-loyalty-tab="${c.id}">
+              ${esc(c.title)}
+            </button>`).join('')}
+        </div>` : ''}
+    </div>
+
+    <div class="loyalty-cards-pair">
+      <!-- Front Card (inspired by classic café loyalty card) -->
+      <div class="loyalty-physical-card loyalty-card-front">
+        <div class="loyalty-front-body">
+          <div class="loyalty-cup-emblem" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="60" height="60" fill="none">
+              <circle cx="32" cy="32" r="24" fill="#4C2007"/>
+              <circle cx="32" cy="32" r="20" fill="#FFFFFF"/>
+              <circle cx="32" cy="32" r="16" fill="#C9A27B"/>
+              <path d="M23 27c2-5 9-7 14-4" stroke="#F7F7D3" stroke-width="2.2" stroke-linecap="round" opacity="0.7"/>
+              <path d="M12 45l7-6" stroke="#4C2007" stroke-width="6" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="loyalty-front-divider" aria-hidden="true"></div>
+          <div class="loyalty-front-copy">
+            <div class="loyalty-wordmark"><span class="is-gold">LOYALTY</span><span class="is-cocoa">CARD</span></div>
+            <div class="loyalty-shop-ribbon">${esc(card.title)}</div>
+            <p class="loyalty-front-desc">${esc(card.subtitle || qualifyingText)}</p>
+          </div>
+        </div>
+        <div class="loyalty-front-footer">
+          <form class="loyalty-phone-form" id="loyalty-phone-form">
+            <label for="loyalty-phone-input" class="visually-hidden">Your phone number</label>
+            <input type="tel" id="loyalty-phone-input" value="${esc(loyaltyPhone)}" placeholder="Enter your phone (+961…)" maxlength="30" autocomplete="tel">
+            <button type="submit" class="btn btn-gold btn-sm">${loyaltyWallet.phone ? 'Sync' : 'Load Card'}</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- Back Card (Stamp Grid 1..N) -->
+      <div class="loyalty-physical-card loyalty-card-back">
+        <div class="loyalty-stamp-grid ${required > 10 ? 'is-dense' : ''}">
+          ${circlesHtml}
+        </div>
+        <div class="loyalty-back-footer">
+          <div class="loyalty-back-headline">COLLECT ALL ${required} STAMPS</div>
+          <div class="loyalty-back-sub">and receive <strong>${esc(card.reward_label)}</strong></div>
+          <div class="loyalty-back-status-row">
+            ${card.can_redeem
+              ? `<span class="loyalty-status-pill is-ready">Card Full (${stampsCount}/${required}) · Reward Ready!</span>
+                 <button type="button" class="btn btn-gold btn-sm" data-redeem-go-cart="${card.id}">Redeem in Cart →</button>`
+              : loyaltyWallet.phone
+                ? `<span class="loyalty-status-pill">${stampsCount} / ${required} stamps · ${remaining} more to unlock</span>`
+                : `<span class="loyalty-status-pill">${esc(qualifyingText)}</span>`}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
 
 const ordersOpen = settings.orders_open !== '0';
 if (!ordersOpen) {
@@ -235,6 +471,10 @@ function fromPrice(item) {
 function inferMenuBadges(item) {
   const text = `${item.name} ${item.description} ${item.category}`.toLowerCase();
   const badges = [];
+  const loyaltyCard = getLoyaltyCardForItem(item);
+  if (loyaltyCard) {
+    badges.push({ label: loyaltyCard.badge_text || '+1 Stamp', cls: 'badge-loyalty' });
+  }
   if (item.compare_price_cents > item.price_cents) {
     badges.push({ label: `Save ${money(item.compare_price_cents - item.price_cents)}`, cls: 'badge-offer' });
   }
@@ -852,15 +1092,65 @@ function renderCart() {
     }
   }
 
+  const loyaltyState = computeCartLoyaltyState(subtotal);
+  const discountedSubtotal = Math.max(0, subtotal - loyaltyState.discountCents);
+  const finalTotal = discountedSubtotal + fee;
+
+  const cartLoyaltyBox = document.getElementById('cart-loyalty-box');
+  if (cartLoyaltyBox) {
+    const hasCards = (loyaltyWallet.cards || []).length > 0;
+    if (!hasCards || count === 0) {
+      cartLoyaltyBox.hidden = true;
+      cartLoyaltyBox.innerHTML = '';
+    } else {
+      cartLoyaltyBox.hidden = false;
+      const earnHtml = loyaltyState.pending.length
+        ? `<div class="cart-loyalty-earn">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="12" r="2"/><path d="M13 10h5M13 14h3"/></svg>
+            <span>This order earns ${loyaltyState.pending.map((p) => `<strong>+${p.earned} stamp${p.earned === 1 ? '' : 's'}</strong> on ${esc(p.card.title)}`).join(' · ')} once confirmed.</span>
+           </div>`
+        : '';
+
+      const redeemHtml = loyaltyState.redeemable.length
+        ? loyaltyState.redeemable.map((c) => {
+            const checked = loyaltyState.activeRedeem?.id === c.id;
+            return `
+              <label class="cart-loyalty-redeem ${checked ? 'is-applied' : ''}">
+                <input type="checkbox" data-toggle-loyalty-redeem="${c.id}" ${checked ? 'checked' : ''}>
+                <span class="cart-loyalty-redeem-copy">
+                  <strong>Redeem ${esc(c.title)} (${c.stamps}/${c.stamps_required} stamps)</strong>
+                  <span>${esc(c.reward_label)}</span>
+                </span>
+                <span class="cart-loyalty-redeem-pill">${checked ? 'Applied' : 'Apply'}</span>
+              </label>`;
+          }).join('')
+        : !loyaltyWallet.phone
+          ? `<div class="cart-loyalty-hint">Enter your phone number below to check &amp; redeem your loyalty card stamps.</div>`
+          : '';
+
+      cartLoyaltyBox.innerHTML = earnHtml + redeemHtml;
+      if (!cartLoyaltyBox.innerHTML.trim()) cartLoyaltyBox.hidden = true;
+    }
+  }
+
   const sumRows = document.getElementById('sum-rows');
   if (sumRows) {
-    sumRows.innerHTML = fee
-      ? `<div class="sum-row"><span>Subtotal</span><span>${money(subtotal)}</span></div>
-         <div class="sum-row"><span>Delivery</span><span>${money(fee)}</span></div>`
-      : '';
+    const rows = [];
+    if (fee || loyaltyState.discountCents > 0 || loyaltyState.freeItemNote) {
+      rows.push(`<div class="sum-row"><span>Subtotal</span><span>${money(subtotal)}</span></div>`);
+    }
+    if (loyaltyState.discountCents > 0) {
+      rows.push(`<div class="sum-row sum-row-loyalty"><span>Loyalty Reward (${esc(loyaltyState.activeRedeem.reward_label)})</span><span>-${money(loyaltyState.discountCents)}</span></div>`);
+    } else if (loyaltyState.freeItemNote) {
+      rows.push(`<div class="sum-row sum-row-loyalty"><span>Loyalty Reward</span><span>${esc(loyaltyState.freeItemNote)}</span></div>`);
+    }
+    if (fee) {
+      rows.push(`<div class="sum-row"><span>Delivery</span><span>${money(fee)}</span></div>`);
+    }
+    sumRows.innerHTML = rows.join('');
   }
   const cartTotalEl = document.getElementById('cart-total');
-  if (cartTotalEl) cartTotalEl.textContent = money(subtotal + fee);
+  if (cartTotalEl) cartTotalEl.textContent = money(finalTotal);
 
   const bar = document.getElementById('cart-bar');
   if (bar) {
@@ -868,7 +1158,7 @@ function renderCart() {
     const barCount = document.getElementById('cart-bar-count');
     const barTotal = document.getElementById('cart-bar-total');
     if (barCount) barCount.textContent = `View cart · ${count} item${count === 1 ? '' : 's'}`;
-    if (barTotal) barTotal.textContent = money(subtotal + fee);
+    if (barTotal) barTotal.textContent = money(finalTotal);
   }
 }
 
@@ -1324,6 +1614,20 @@ function showProductView(productId) {
           <strong>Tasting Note:</strong> ${esc(inferPairing(item))}
         </div>
 
+        ${(() => {
+          const lc = getLoyaltyCardForItem(item);
+          if (!lc) return '';
+          const prog = loyaltyWallet.phone ? ` · You have <strong>${lc.stamps}/${lc.stamps_required}</strong> stamps` : '';
+          return `
+            <div class="product-loyalty-callout">
+              <div class="product-loyalty-callout-copy">
+                <span class="product-loyalty-kicker">LOYALTY CARD · ${esc(lc.badge_text)}</span>
+                <p>Grab this creation to earn <strong>+1 stamp</strong> on <strong>${esc(lc.title)}</strong>${prog}. Collect ${lc.stamps_required} for <strong>${esc(lc.reward_label)}</strong>.</p>
+              </div>
+              <a class="btn btn-outline btn-sm" href="#loyalty">View Card →</a>
+            </div>`;
+        })()}
+
         <div id="product-options-root">
           ${optionsHtml}
         </div>
@@ -1602,6 +1906,11 @@ function handleHashRouting() {
     return;
   }
 
+  if (hash === '#loyalty' || hash === '#loyalty-showcase') {
+    showMenuHomeView({ scrollTarget: document.getElementById('loyalty-showcase') });
+    return;
+  }
+
   if (hash === '#visit' || hash === '#visit-section') {
     showMenuHomeView({ scrollTarget: visitSection });
     return;
@@ -1854,6 +2163,66 @@ const markFormStep = () => {
 form?.addEventListener('focusin', markFormStep);
 form?.addEventListener('change', markFormStep);
 
+// ---------- Loyalty Card Events & Checkout Phone Sync ----------
+const loyaltyShowcaseEl = document.getElementById('loyalty-showcase');
+loyaltyShowcaseEl?.addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-loyalty-tab]');
+  if (tab) {
+    playClick();
+    selectedLoyaltyCardId = Number(tab.dataset.loyaltyTab);
+    renderLoyaltyShowcase();
+    return;
+  }
+  const redeemGo = e.target.closest('[data-redeem-go-cart]');
+  if (redeemGo) {
+    playClick();
+    redeemLoyaltyCardId = Number(redeemGo.dataset.redeemGoCart);
+    renderCart();
+    window.location.hash = '#cart';
+  }
+});
+
+loyaltyShowcaseEl?.addEventListener('submit', (e) => {
+  if (e.target.id !== 'loyalty-phone-form') return;
+  e.preventDefault();
+  playClick();
+  const input = document.getElementById('loyalty-phone-input');
+  const phone = input?.value.trim() || '';
+  if (form?.customer_phone && phone && !form.customer_phone.value.trim()) {
+    form.customer_phone.value = phone;
+  }
+  loadLoyaltyWallet(phone);
+});
+
+document.getElementById('cart-loyalty-box')?.addEventListener('change', (e) => {
+  const cb = e.target.closest('[data-toggle-loyalty-redeem]');
+  if (!cb) return;
+  playClick();
+  const cardId = Number(cb.dataset.toggleLoyaltyRedeem);
+  redeemLoyaltyCardId = cb.checked ? cardId : null;
+  renderCart();
+});
+
+// Pre-fill checkout phone if remembered, and auto-sync loyalty wallet as customer types their phone.
+if (form?.customer_phone) {
+  if (loyaltyPhone && !form.customer_phone.value.trim()) {
+    form.customer_phone.value = loyaltyPhone;
+  }
+  let phoneSyncTimer = null;
+  form.customer_phone.addEventListener('input', () => {
+    clearTimeout(phoneSyncTimer);
+    const val = form.customer_phone.value.trim();
+    phoneSyncTimer = setTimeout(() => {
+      if (val.replace(/\D/g, '').length >= 7) loadLoyaltyWallet(val);
+    }, 450);
+  });
+}
+
+// Initial loyalty card render & wallet hydration
+updateHeaderLoyaltyPill();
+renderLoyaltyShowcase();
+if (loyaltyPhone) loadLoyaltyWallet(loyaltyPhone, { persist: false });
+
 renderCart();
 handleHashRouting();
 
@@ -1865,6 +2234,7 @@ form.addEventListener('submit', async (event) => {
   const data = Object.fromEntries(new FormData(form));
   data.fulfillment = fulfillment();
   data.branch = branchOf()?.id;
+  if (redeemLoyaltyCardId) data.loyalty_redeem_card_id = redeemLoyaltyCardId;
   data.items = cart.map((l) => (
     l.custom_box
       ? { quantity: l.quantity, custom_box: l.custom_box }
@@ -1878,7 +2248,9 @@ form.addEventListener('submit', async (event) => {
   try {
     const order = await api('/api/orders/menu', { method: 'POST', body: data });
     cart = [];
+    redeemLoyaltyCardId = null;
     saveCart();
+    if (data.customer_phone) loadLoyaltyWallet(data.customer_phone);
     showConfirmation(order, data.customer_name);
     openWhatsApp(order.whatsapp_url);
   } catch (err) {
@@ -1894,12 +2266,24 @@ function showConfirmation(order, name) {
   confetti();
   playCelebration();
   if (cartConfirmation) {
+    const loyaltyNotice = [];
+    if (order.loyalty_reward_label) {
+      loyaltyNotice.push(`<strong>Loyalty Reward Redeemed:</strong> ${esc(order.loyalty_reward_label)}${order.loyalty_discount_cents ? ` (-${money(order.loyalty_discount_cents)})` : ''}`);
+    }
+    if (Array.isArray(order.potential_stamps) && order.potential_stamps.length) {
+      const txt = order.potential_stamps.map((p) => `<strong>+${p.count} stamp${p.count === 1 ? '' : 's'}</strong> on ${esc(p.title)}`).join(' · ');
+      loyaltyNotice.push(`You'll earn ${txt} as soon as our kitchen confirms your order.`);
+    }
+    const loyaltyHtml = loyaltyNotice.length
+      ? `<div class="confirm-loyalty-note">${loyaltyNotice.join('<br>')} <a href="#loyalty" class="confirm-loyalty-link">View Loyalty Card →</a></div>`
+      : '';
+
     cartConfirmation.innerHTML = orderConfirmation(order, {
       name,
       title: 'your order is in!',
       shopName: settings.shop_name,
       links: `<a class="btn btn-gold" href="/track?site=menu&code=${encodeURIComponent(order.order_code || order.code)}">Track order live</a><a class="btn btn-outline" href="#menu">Order more from menu</a>`,
-    });
+    }) + loyaltyHtml;
     cartConfirmation.hidden = false;
   }
   renderCart();
