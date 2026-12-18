@@ -7,6 +7,7 @@ import {
 } from '../auth.js';
 import { CAKE_GROUPS } from '../cake-groups.js';
 import { normalizeOptions, parseOptions } from '../menu-options.js';
+import { getAllCards, parseCard, awardStampsForOrder, adminStampCustomer, normalizePhone } from '../loyalty.js';
 import { HttpError, bad, text, int, money, bool, hexColor, url, email, whatsappNumber, mediaPathOrUrl } from '../validate.js';
 
 export const router = Router();
@@ -105,9 +106,14 @@ router.get('/orders', (req, res) => {
 router.patch('/orders/:id', (req, res) => {
   const status = String(req.body?.status);
   if (!STATUSES.includes(status)) throw bad('Unknown status.');
-  const { changes } = db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, int(req.params.id, 'Order'));
+  const orderId = int(req.params.id, 'Order');
+  const { changes } = db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, orderId);
   if (!changes) throw new HttpError(404, 'Order not found.');
-  res.json({ ok: true });
+  let loyalty = { awarded: 0, details: [] };
+  if (status === 'confirmed' || status === 'completed') {
+    loyalty = awardStampsForOrder(orderId);
+  }
+  res.json({ ok: true, loyalty });
 });
 
 // Image uploads (menu items and gallery) use the shared helpers in src/uploads.js.
@@ -603,3 +609,147 @@ router.put('/settings', (req, res) => {
   }
   res.json(getSettings());
 });
+
+// ---------- Loyalty Stamp Cards ----------
+
+const QUALIFYING_MODES = ['items', 'category', 'any'];
+const REWARD_TYPES = ['free_item', 'percent', 'fixed'];
+
+function loyaltyCardFields(body) {
+  const qualifying_mode = QUALIFYING_MODES.includes(String(body.qualifying_mode))
+    ? String(body.qualifying_mode) : 'items';
+  const reward_type = REWARD_TYPES.includes(String(body.reward_type))
+    ? String(body.reward_type) : 'free_item';
+
+  let itemIds = [];
+  if (qualifying_mode === 'items') {
+    const raw = Array.isArray(body.qualifying_item_ids)
+      ? body.qualifying_item_ids
+      : (() => { try { return JSON.parse(body.qualifying_item_ids || '[]'); } catch { return []; } })();
+    itemIds = [...new Set(raw.map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!itemIds.length) throw bad('Select at least one qualifying product, or switch to a category / any item.');
+  }
+
+  const qualifying_category = qualifying_mode === 'category'
+    ? text(body.qualifying_category, 'Qualifying category', { required: true, max: 60 })
+    : '';
+
+  const stamps_required = int(body.stamps_required ?? 10, 'Stamps required', { min: 2, max: 20 });
+
+  let reward_item_id = null;
+  let reward_value = 0;
+  if (reward_type === 'free_item') {
+    if (body.reward_item_id !== undefined && body.reward_item_id !== '' && body.reward_item_id !== null) {
+      reward_item_id = int(body.reward_item_id, 'Reward item');
+    }
+  } else if (reward_type === 'percent') {
+    reward_value = int(body.reward_value, 'Discount percentage', { min: 1, max: 100 });
+  } else if (reward_type === 'fixed') {
+    reward_value = money(body.reward_value, 'Discount amount');
+    if (reward_value <= 0) throw bad('Discount amount must be greater than 0.');
+  }
+
+  return {
+    title: text(body.title, 'Card title', { required: true, max: 100 }),
+    subtitle: text(body.subtitle, 'Subtitle', { max: 240 }),
+    stamps_required,
+    qualifying_mode,
+    qualifying_item_ids: JSON.stringify(itemIds),
+    qualifying_category,
+    reward_type,
+    reward_item_id,
+    reward_value,
+    reward_label: text(body.reward_label, 'Reward label', { max: 100 }),
+    badge_text: text(body.badge_text, 'Product badge', { max: 30 }) || '+1 Stamp',
+    active: bool(body.active) ? 1 : 0,
+    sort_order: sortOrder(body.sort_order),
+  };
+}
+
+router.get('/loyalty/cards', (req, res) => {
+  res.json(getAllCards());
+});
+
+router.post('/loyalty/cards', (req, res) => {
+  const f = loyaltyCardFields(req.body ?? {});
+  const { lastInsertRowid } = db.prepare(`
+    INSERT INTO loyalty_cards (
+      title, subtitle, stamps_required, qualifying_mode, qualifying_item_ids,
+      qualifying_category, reward_type, reward_item_id, reward_value,
+      reward_label, badge_text, active, sort_order
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    f.title, f.subtitle, f.stamps_required, f.qualifying_mode, f.qualifying_item_ids,
+    f.qualifying_category, f.reward_type, f.reward_item_id, f.reward_value,
+    f.reward_label, f.badge_text, f.active, f.sort_order,
+  );
+  res.status(201).json(parseCard(db.prepare('SELECT * FROM loyalty_cards WHERE id = ?').get(lastInsertRowid)));
+});
+
+router.put('/loyalty/cards/:id', (req, res) => {
+  const id = int(req.params.id, 'Loyalty card');
+  if (!db.prepare('SELECT 1 FROM loyalty_cards WHERE id = ?').get(id)) {
+    throw new HttpError(404, 'Loyalty card not found.');
+  }
+  const f = loyaltyCardFields(req.body ?? {});
+  db.prepare(`
+    UPDATE loyalty_cards
+    SET title = ?, subtitle = ?, stamps_required = ?, qualifying_mode = ?, qualifying_item_ids = ?,
+        qualifying_category = ?, reward_type = ?, reward_item_id = ?, reward_value = ?,
+        reward_label = ?, badge_text = ?, active = ?, sort_order = ?
+    WHERE id = ?
+  `).run(
+    f.title, f.subtitle, f.stamps_required, f.qualifying_mode, f.qualifying_item_ids,
+    f.qualifying_category, f.reward_type, f.reward_item_id, f.reward_value,
+    f.reward_label, f.badge_text, f.active, f.sort_order, id,
+  );
+  res.json(parseCard(db.prepare('SELECT * FROM loyalty_cards WHERE id = ?').get(id)));
+});
+
+router.delete('/loyalty/cards/:id', (req, res) => {
+  const id = int(req.params.id, 'Loyalty card');
+  const { changes } = db.prepare('DELETE FROM loyalty_cards WHERE id = ?').run(id);
+  if (!changes) throw new HttpError(404, 'Loyalty card not found.');
+  res.json({ ok: true });
+});
+
+router.get('/loyalty/members', (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const cardId = req.query.card_id ? int(req.query.card_id, 'Loyalty card') : null;
+  let rows = db.prepare(`
+    SELECT w.*, c.title AS card_title, c.stamps_required, c.reward_label, c.reward_type
+    FROM loyalty_wallets w
+    JOIN loyalty_cards c ON c.id = w.card_id
+    ORDER BY w.updated_at DESC, w.id DESC
+    LIMIT 200
+  `).all();
+  if (cardId) rows = rows.filter((r) => r.card_id === cardId);
+  if (q) {
+    const qDigits = normalizePhone(q) || q;
+    rows = rows.filter((r) =>
+      String(r.customer_phone).toLowerCase().includes(q)
+      || String(r.customer_phone).includes(qDigits)
+      || String(r.customer_name || '').toLowerCase().includes(q));
+  }
+  res.json(rows.map((r) => ({ ...r, can_redeem: r.stamps >= r.stamps_required })));
+});
+
+router.post('/loyalty/stamp', (req, res) => {
+  const body = req.body ?? {};
+  const cardId = int(body.card_id, 'Loyalty card');
+  const customerName = text(body.customer_name, 'Customer name', { max: 80 });
+  const action = body.action === 'redeem' ? 'redeem' : 'stamp';
+  const delta = body.delta === undefined ? 1 : Number(body.delta);
+  const note = text(body.note, 'Note', { max: 140 });
+  const result = adminStampCustomer({
+    cardId,
+    rawPhone: body.customer_phone,
+    customerName,
+    action,
+    delta,
+    note,
+  });
+  res.json({ ok: true, ...result });
+});
+

@@ -126,6 +126,8 @@ export async function serverlessApi(rawPath, { method = 'GET', body, form } = {}
   if (method === 'GET' && path === '/api/gallery') return state.gallery_images || [];
   if (method === 'GET' && path === '/api/reviews') return (state.reviews || []).filter((r) => r.available !== 0);
   if (method === 'GET' && path === '/api/faqs') return (state.faqs || []).filter((f) => f.available !== 0);
+  if (method === 'GET' && path === '/api/loyalty/cards') return parseLoyaltyCards(state, true);
+  if (method === 'GET' && path === '/api/loyalty/wallet') return getStaticWallet(state, url.searchParams.get('phone'));
 
   const trackMatch = path.match(/^\/api\/orders\/track\/([^/]+)$/);
   if (method === 'GET' && trackMatch) {
@@ -397,6 +399,73 @@ export async function serverlessApi(rawPath, { method = 'GET', body, form } = {}
     saveDb(state);
     return state.settings;
   }
+  if (method === 'GET' && path === '/api/admin/loyalty/cards') {
+    return parseLoyaltyCards(state, false);
+  }
+  if (method === 'POST' && path === '/api/admin/loyalty/cards') {
+    const cards = (state.loyalty_cards ||= []);
+    const row = { id: nextId(cards), ...staticLoyaltyFields(data), created_at: new Date().toISOString() };
+    cards.push(row);
+    saveDb(state);
+    return parseLoyaltyCards(state, false).find((c) => c.id === row.id);
+  }
+  const loyaltyCardMatch = path.match(/^\/api\/admin\/loyalty\/cards\/(\d+)$/);
+  if (loyaltyCardMatch && method === 'PUT') {
+    const id = Number(loyaltyCardMatch[1]);
+    const row = (state.loyalty_cards || []).find((c) => Number(c.id) === id);
+    if (!row) fail(404, 'Loyalty card not found.');
+    Object.assign(row, staticLoyaltyFields(data));
+    saveDb(state);
+    return parseLoyaltyCards(state, false).find((c) => c.id === id);
+  }
+  if (loyaltyCardMatch && method === 'DELETE') {
+    const id = Number(loyaltyCardMatch[1]);
+    state.loyalty_cards = (state.loyalty_cards || []).filter((c) => Number(c.id) !== id);
+    state.loyalty_wallets = (state.loyalty_wallets || []).filter((w) => Number(w.card_id) !== id);
+    saveDb(state);
+    return { ok: true };
+  }
+  if (method === 'GET' && path === '/api/admin/loyalty/members') {
+    const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+    const cardMap = new Map(parseLoyaltyCards(state, false).map((c) => [c.id, c]));
+    let rows = (state.loyalty_wallets || []).map((w) => {
+      const c = cardMap.get(Number(w.card_id));
+      return {
+        ...w,
+        card_title: c?.title || 'Card',
+        stamps_required: c?.stamps_required || 10,
+        reward_label: c?.reward_label || '',
+        can_redeem: w.stamps >= (c?.stamps_required || 10),
+      };
+    });
+    if (q) rows = rows.filter((r) => String(r.customer_phone).toLowerCase().includes(q) || String(r.customer_name || '').toLowerCase().includes(q));
+    return rows;
+  }
+  if (method === 'POST' && path === '/api/admin/loyalty/stamp') {
+    const phone = normPhone(data.customer_phone);
+    if (!phone) fail(400, 'Please enter a valid customer phone number.');
+    const card = parseLoyaltyCards(state, false).find((c) => c.id === Number(data.card_id));
+    if (!card) fail(404, 'Loyalty card not found.');
+    const wallets = (state.loyalty_wallets ||= []);
+    let w = wallets.find((x) => Number(x.card_id) === card.id && x.customer_phone === phone);
+    if (!w) {
+      w = { id: nextId(wallets), card_id: card.id, customer_phone: phone, customer_name: str(data.customer_name), stamps: 0, total_stamps_earned: 0, rewards_redeemed: 0, updated_at: new Date().toISOString() };
+      wallets.push(w);
+    }
+    if (data.action === 'redeem') {
+      if (w.stamps < card.stamps_required) fail(400, `Customer has ${w.stamps}/${card.stamps_required} stamps.`);
+      w.stamps -= card.stamps_required;
+      w.rewards_redeemed += 1;
+    } else {
+      const delta = Number(data.delta ?? 1);
+      w.stamps = Math.max(0, w.stamps + delta);
+      if (delta > 0) w.total_stamps_earned += delta;
+    }
+    if (data.customer_name) w.customer_name = str(data.customer_name);
+    w.updated_at = new Date().toISOString();
+    saveDb(state);
+    return { ok: true, card, phone, stamps: w.stamps, redeemed: data.action === 'redeem' };
+  }
   if (method === 'POST' && path === '/api/admin/gallery') {
     fail(400, 'Photo uploads need the live server. This preview site can\'t store photos.');
   }
@@ -650,4 +719,72 @@ async function checkPassword(state, admin, password) {
   const [scheme, rounds, saltHex, hashHex] = String(admin.password_hash || '').split('$');
   if (scheme !== 'pbkdf2') return false;
   return (await derive(password, fromHex(saltHex), Number(rounds))) === hashHex;
+}
+
+function normPhone(raw) {
+  const s = String(raw || '').trim();
+  const digits = s.replace(/\D/g, '');
+  if (digits.length < 6) return '';
+  return s.startsWith('+') ? `+${digits}` : digits;
+}
+
+function parseLoyaltyCards(state, activeOnly) {
+  const menuById = new Map((state.menu_items || []).map((m) => [Number(m.id), m]));
+  return sortRows((state.loyalty_cards || []).filter((c) => !activeOnly || Number(c.active) !== 0)).map((c) => {
+    let ids = [];
+    try { ids = Array.isArray(c.qualifying_item_ids) ? c.qualifying_item_ids.map(Number) : JSON.parse(c.qualifying_item_ids || '[]').map(Number); } catch { ids = []; }
+    const rewardItem = c.reward_item_id ? menuById.get(Number(c.reward_item_id)) : null;
+    const wallets = (state.loyalty_wallets || []).filter((w) => Number(w.card_id) === Number(c.id));
+    return {
+      ...c,
+      active: Number(c.active) ? 1 : 0,
+      stamps_required: Math.max(2, Number(c.stamps_required) || 10),
+      qualifying_item_ids: ids,
+      reward_item_id: c.reward_item_id ? Number(c.reward_item_id) : null,
+      reward_item_name: rewardItem?.name || '',
+      reward_item_price_cents: rewardItem?.price_cents || 0,
+      reward_value: Number(c.reward_value) || 0,
+      reward_label: c.reward_label || (c.reward_type === 'percent' ? `${c.reward_value}% OFF` : c.reward_type === 'fixed' ? `$${((c.reward_value || 0) / 100).toFixed(2)} OFF` : (rewardItem ? `1 FREE ${rewardItem.name}` : '1 FREE item')),
+      badge_text: c.badge_text || '+1 Stamp',
+      member_count: wallets.length,
+      active_stamps: wallets.reduce((s, w) => s + (w.stamps || 0), 0),
+      total_redeemed: wallets.reduce((s, w) => s + (w.rewards_redeemed || 0), 0),
+    };
+  });
+}
+
+function getStaticWallet(state, rawPhone) {
+  const phone = normPhone(rawPhone);
+  const cards = parseLoyaltyCards(state, true);
+  const wallets = new Map((state.loyalty_wallets || []).filter((w) => w.customer_phone === phone).map((w) => [Number(w.card_id), w]));
+  return {
+    phone,
+    cards: cards.map((c) => {
+      const w = wallets.get(c.id);
+      const stamps = w ? w.stamps : 0;
+      return { ...c, stamps, total_stamps_earned: w?.total_stamps_earned || 0, rewards_redeemed: w?.rewards_redeemed || 0, can_redeem: stamps >= c.stamps_required };
+    }),
+    events: [],
+  };
+}
+
+function staticLoyaltyFields(d) {
+  const mode = ['items', 'category', 'any'].includes(d.qualifying_mode) ? d.qualifying_mode : 'items';
+  const rtype = ['free_item', 'percent', 'fixed'].includes(d.reward_type) ? d.reward_type : 'free_item';
+  const ids = Array.isArray(d.qualifying_item_ids) ? d.qualifying_item_ids.map(Number) : [];
+  return {
+    title: str(d.title),
+    subtitle: str(d.subtitle),
+    stamps_required: Math.min(20, Math.max(2, toInt(d.stamps_required, 10))),
+    qualifying_mode: mode,
+    qualifying_item_ids: JSON.stringify(ids),
+    qualifying_category: mode === 'category' ? str(d.qualifying_category) : '',
+    reward_type: rtype,
+    reward_item_id: rtype === 'free_item' && d.reward_item_id ? Number(d.reward_item_id) : null,
+    reward_value: rtype === 'fixed' ? toCents(d.reward_value) : toInt(d.reward_value),
+    reward_label: str(d.reward_label),
+    badge_text: str(d.badge_text) || '+1 Stamp',
+    active: bool(d.active) ? 1 : 0,
+    sort_order: toInt(d.sort_order),
+  };
 }

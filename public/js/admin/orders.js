@@ -238,6 +238,8 @@ function orderCard(o) {
           <ul class="order-items">${items}</ul>
           ${o.notes ? `<p class="order-notes"><strong>Notes:</strong> ${esc(o.notes)}</p>` : ''}
           ${o.reference_image ? `<a class="ref-photo" href="/uploads/${esc(o.reference_image)}" target="_blank" rel="noopener"><img src="/uploads/${esc(o.reference_image)}" alt="Customer's inspiration photo" loading="lazy"><span>Inspiration photo · open full size</span></a>` : ''}
+          ${o.loyalty_reward_label ? `<div class="order-loyalty-pill is-redeemed">Loyalty Reward Applied: ${esc(o.loyalty_reward_label)}${o.loyalty_discount_cents ? ` (-${money(o.loyalty_discount_cents)})` : ''}</div>` : ''}
+          ${o.loyalty_stamps_awarded ? `<div class="order-loyalty-pill is-stamped">+${o.loyalty_stamps_awarded} loyalty stamp${o.loyalty_stamps_awarded === 1 ? '' : 's'} awarded</div>` : ''}
         </div>
       </div>
       <div class="order-foot">
@@ -268,8 +270,10 @@ function timeAgo(sqliteUtc) {
 
 async function setStatus(id, status) {
   try {
-    await adminApi(`/orders/${id}`, { method: 'PATCH', body: { status } });
-    toast(`Order marked as ${(STATUS_LABELS[status] || status).toLowerCase()}.`);
+    const res = await adminApi(`/orders/${id}`, { method: 'PATCH', body: { status } });
+    const awarded = res?.loyalty?.awarded || 0;
+    const baseMsg = `Order marked as ${(STATUS_LABELS[status] || status).toLowerCase()}.`;
+    toast(awarded > 0 ? `${baseMsg} +${awarded} loyalty stamp${awarded === 1 ? '' : 's'} awarded!` : baseMsg);
     document.dispatchEvent(new Event('admin:changed'));
   } catch (err) {
     toast(err.message, true);

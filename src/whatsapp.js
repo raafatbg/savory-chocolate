@@ -47,6 +47,9 @@ export function orderMessage({ type, order, who, lines, notes, branch, photoUrl,
   if (notes) out.push('', `${type === 'cake' ? 'Design notes' : 'Notes'}: ${notes}`);
   if (photoUrl) out.push('', `Inspiration photo: ${photoUrl}`);
   out.push('');
+  if (order.loyalty_reward_label) {
+    out.push(`Loyalty reward: ${order.loyalty_reward_label}${order.loyalty_discount_cents ? ` (-${money(order.loyalty_discount_cents)})` : ''}`);
+  }
   if (order.delivery_fee_cents) out.push(`Delivery fee: ${money(order.delivery_fee_cents)}`);
   out.push(`*Total: ${money(order.total_cents)}* (pay on ${delivery ? 'delivery' : 'pickup'})`);
   return out.join('\n');
